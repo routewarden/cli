@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/routewarden/cli/engine"
+	"gopkg.in/yaml.v3"
 )
 
 func TestEngine_EvaluatePaths(t *testing.T) {
@@ -1180,6 +1181,138 @@ func TestEngine_AllowAndBlockPatterns_Comprehensive(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("Catch-all blockPatterns with explicit allowPatterns alternation", func(t *testing.T) {
+		cfgCatchAll := engine.CreateConfig()
+		cfgCatchAll.EnableDefaultPatterns = false
+		cfgCatchAll.EnableDefaultAllowPatterns = false
+		cfgCatchAll.AllowPatterns = []string{`(?i)^/(favicon\.ico|manifest\.json)$`}
+		cfgCatchAll.BlockPatterns = []string{`(?i)^/.*$`}
+
+		engCatchAll, err := engine.NewEngine(cfgCatchAll)
+		if err != nil {
+			t.Fatalf("NewEngine failed: %v", err)
+		}
+
+		for _, allowedPath := range []string{"/favicon.ico", "/manifest.json", "/FAVICON.ICO"} {
+			res := engCatchAll.Evaluate("GET", allowedPath, "", nil)
+			if res.Blocked || !res.Allowed {
+				t.Errorf("expected %s to be allowed over catch-all blockPatterns, got Blocked=%v Allowed=%v Reason=%q", allowedPath, res.Blocked, res.Allowed, res.Reason)
+			}
+		}
+
+		res := engCatchAll.Evaluate("GET", "/index.html", "", nil)
+		if !res.Blocked {
+			t.Errorf("expected /index.html to be blocked by catch-all blockPatterns")
+		}
+	})
+
+	t.Run("Double-escaped dots in allowPatterns over catch-all blockPatterns", func(t *testing.T) {
+		cfg := engine.CreateConfig()
+		cfg.EnableDefaultPatterns = false
+		cfg.EnableDefaultAllowPatterns = false
+		cfg.AllowPatterns = []string{`(?i)^/(favicon\\.ico|manifest\\.json)$`}
+		cfg.BlockPatterns = []string{`(?i)^/.*$`}
+
+		eng, err := engine.NewEngine(cfg)
+		if err != nil {
+			t.Fatalf("NewEngine failed: %v", err)
+		}
+
+		for _, p := range []string{"/favicon.ico", "/manifest.json", "/FAVICON.ICO"} {
+			res := eng.Evaluate("GET", p, "", nil)
+			if res.Blocked || !res.Allowed {
+				t.Errorf("expected %s to be allowed with double-escaped allowPatterns, got Blocked=%v Allowed=%v Reason=%q", p, res.Blocked, res.Allowed, res.Reason)
+			}
+		}
+		for _, p := range []string{"/index.html", "/faviconXico", "/favicon.ico/extra", "/sub/favicon.ico"} {
+			res := eng.Evaluate("GET", p, "", nil)
+			if !res.Blocked {
+				t.Errorf("expected %s to be blocked by catch-all blockPatterns", p)
+			}
+		}
+	})
+
+	t.Run("Double-escaped dot edge cases and blockPatterns untouched", func(t *testing.T) {
+		cfgBlock := engine.CreateConfig()
+		cfgBlock.EnableDefaultPatterns = false
+		cfgBlock.EnableDefaultAllowPatterns = false
+		cfgBlock.BlockPatterns = []string{`(?i)^/favicon\\.ico$`}
+
+		engBlock, err := engine.NewEngine(cfgBlock)
+		if err != nil {
+			t.Fatalf("NewEngine failed: %v", err)
+		}
+		if res := engBlock.Evaluate("GET", "/favicon.ico", "", nil); res.Blocked {
+			t.Errorf("expected /favicon.ico to remain allowed when blockPatterns has literal \\\\.")
+		}
+
+		cfgEdge := engine.CreateConfig()
+		cfgEdge.EnableDefaultPatterns = false
+		cfgEdge.EnableDefaultAllowPatterns = false
+		cfgEdge.AllowPatterns = []string{
+			`(?i)^/a\\\.b$`,
+			`(?i)^/c\\\\.d$`,
+			`(?i)^/e[\\.]f$`,
+		}
+		cfgEdge.BlockPatterns = []string{`(?i)^/.*$`}
+
+		engEdge, err := engine.NewEngine(cfgEdge)
+		if err != nil {
+			t.Fatalf("NewEngine failed: %v", err)
+		}
+		for _, tc := range []struct {
+			path          string
+			expectBlocked bool
+		}{
+			{`/a\.b`, false},
+			{`/a.b`, true},
+			{`/c\\Xd`, false},
+			{`/c\.d`, true},
+			{`/e\f`, false},
+			{`/e.f`, false},
+			{`/eXf`, true},
+		} {
+			res := engEdge.Evaluate("GET", tc.path, "", nil)
+			if res.Blocked != tc.expectBlocked {
+				t.Errorf("edge path %q: expected Blocked=%v, got %v (reason=%q)", tc.path, tc.expectBlocked, res.Blocked, res.Reason)
+			}
+		}
+	})
+
+	t.Run("GenerateCaddyfile and GenerateTraefikLabels preserve regex escaping", func(t *testing.T) {
+		cfg := engine.CreateConfig()
+		cfg.AllowPatterns = []string{`(?i)^/(favicon\.ico|manifest\.json)$`, `(?i)^/quoted"path$`}
+		cfg.BlockPatterns = []string{`(?i)^/.*$`}
+
+		caddyOut := cfg.GenerateCaddyfile()
+		if !strings.Contains(caddyOut, `allow_patterns "(?i)^/(favicon\.ico|manifest\.json)$"`) {
+			t.Errorf("expected Caddyfile allow_patterns to preserve single-backslash regex:\n%s", caddyOut)
+		}
+		if !strings.Contains(caddyOut, "allow_patterns `(?i)^/quoted\"path$`") {
+			t.Errorf("expected Caddyfile allow_patterns to wrap embedded quote in backticks:\n%s", caddyOut)
+		}
+		if strings.Contains(caddyOut, `favicon\\.ico`) {
+			t.Errorf("GenerateCaddyfile must not double-escape backslashes:\n%s", caddyOut)
+		}
+
+		labelsOut := cfg.GenerateTraefikLabels()
+		var parsed struct {
+			Labels []string `yaml:"labels"`
+		}
+		if err := yaml.Unmarshal([]byte(labelsOut), &parsed); err != nil {
+			t.Fatalf("GenerateTraefikLabels produced invalid YAML: %v\n%s", err, labelsOut)
+		}
+		foundAllow := false
+		for _, l := range parsed.Labels {
+			if l == `traefik.http.middlewares.warden.plugin.routewarden.allowPatterns=(?i)^/(favicon\.ico|manifest\.json)$,(?i)^/quoted"path$` {
+				foundAllow = true
+			}
+		}
+		if !foundAllow {
+			t.Errorf("expected unmarshaled Traefik label to preserve single-backslash regex, got labels: %v\nraw:\n%s", parsed.Labels, labelsOut)
+		}
+	})
 }
 
 func TestEngine_CleanIP_Comprehensive(t *testing.T) {

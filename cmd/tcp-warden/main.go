@@ -27,7 +27,7 @@ import (
 var defaultConfigFile []byte
 
 var (
-	version = "5.5.0"
+	version = "5.5.1"
 	commit  = "none"
 	date    = "unknown"
 )
