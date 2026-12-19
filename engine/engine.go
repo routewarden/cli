@@ -1027,6 +1027,61 @@ type Engine struct {
 	TrustedProxyNets []*net.IPNet
 }
 
+// normalizeDoubleEscapedDot replaces an exact pair of backslashes followed by a dot (`\\.`)
+// outside character classes with a single backslash followed by a dot (`\.`).
+// Runs of 1, 3, or 4+ backslashes and character classes like `[\\.]` are left untouched.
+func normalizeDoubleEscapedDot(pattern string) (string, bool) {
+	if !strings.Contains(pattern, `\\.`) {
+		return pattern, false
+	}
+	var b strings.Builder
+	b.Grow(len(pattern))
+	changed := false
+	inCharClass := false
+	for i := 0; i < len(pattern); {
+		ch := pattern[i]
+		if ch == '\\' {
+			j := i
+			for j < len(pattern) && pattern[j] == '\\' {
+				j++
+			}
+			bsCount := j - i
+			if bsCount%2 == 1 && j < len(pattern) {
+				b.WriteString(pattern[i : j+1])
+				i = j + 1
+				continue
+			}
+			if bsCount == 2 && !inCharClass && j < len(pattern) && pattern[j] == '.' {
+				b.WriteByte('\\')
+				b.WriteByte('.')
+				i = j + 1
+				changed = true
+				continue
+			}
+			b.WriteString(pattern[i:j])
+			i = j
+			continue
+		}
+		if !inCharClass && ch == '[' {
+			inCharClass = true
+		} else if inCharClass && ch == ']' {
+			inCharClass = false
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String(), changed
+}
+
+// formatCaddyArg formats a string token for a Caddyfile without double-escaping
+// regex backslashes (Caddy's lexer only unescapes `\"` inside double quotes).
+func formatCaddyArg(s string) string {
+	if !strings.Contains(s, "`") && (strings.Contains(s, `"`) || strings.HasSuffix(s, `\`)) {
+		return "`" + s + "`"
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+}
+
 // NewEngine validates and compiles a RouteWarden configuration.
 func NewEngine(cfg *Config) (*Engine, error) {
 	if cfg == nil {
@@ -1264,6 +1319,9 @@ func NewEngine(cfg *Config) (*Engine, error) {
 	for _, p := range allowPatterns {
 		if strings.TrimSpace(p) == "" {
 			continue
+		}
+		if normalized, changed := normalizeDoubleEscapedDot(p); changed {
+			p = normalized
 		}
 		re, err := regexp.Compile(p)
 		if err != nil {
@@ -2680,10 +2738,12 @@ func (cfg *Config) GenerateTraefikLabels() string {
 	}
 
 	if len(cfg.BlockPatterns) > 0 {
-		fmt.Fprintf(&b, "  - \"traefik.http.middlewares.warden.plugin.routewarden.blockPatterns=%s\"\n", strings.Join(cfg.BlockPatterns, ","))
+		val := "traefik.http.middlewares.warden.plugin.routewarden.blockPatterns=" + strings.Join(cfg.BlockPatterns, ",")
+		fmt.Fprintf(&b, "  - '%s'\n", strings.ReplaceAll(val, "'", "''"))
 	}
 	if len(cfg.AllowPatterns) > 0 {
-		fmt.Fprintf(&b, "  - \"traefik.http.middlewares.warden.plugin.routewarden.allowPatterns=%s\"\n", strings.Join(cfg.AllowPatterns, ","))
+		val := "traefik.http.middlewares.warden.plugin.routewarden.allowPatterns=" + strings.Join(cfg.AllowPatterns, ",")
+		fmt.Fprintf(&b, "  - '%s'\n", strings.ReplaceAll(val, "'", "''"))
 	}
 	if cfg.AllowedASNs != nil {
 		fmt.Fprintf(&b, "  - %q\n", "traefik.http.middlewares.warden.plugin.routewarden.allowedASNs="+strings.Join(cfg.AllowedASNs, ","))
@@ -2905,13 +2965,13 @@ func (cfg *Config) GenerateCaddyfile() string {
 		fmt.Fprintf(&b, "    check_body_max_bytes %d\n", cfg.CheckBodyMaxBytes)
 	}
 	for _, p := range cfg.CheckBodyPatterns {
-		fmt.Fprintf(&b, "    check_body_patterns %q\n", p)
+		fmt.Fprintf(&b, "    check_body_patterns %s\n", formatCaddyArg(p))
 	}
 	for _, p := range cfg.BlockPatterns {
-		fmt.Fprintf(&b, "    block_patterns %q\n", p)
+		fmt.Fprintf(&b, "    block_patterns %s\n", formatCaddyArg(p))
 	}
 	for _, a := range cfg.AllowPatterns {
-		fmt.Fprintf(&b, "    allow_patterns %q\n", a)
+		fmt.Fprintf(&b, "    allow_patterns %s\n", formatCaddyArg(a))
 	}
 	if cfg.AllowedASNs != nil {
 		fmt.Fprintf(&b, "    allowed_asns %s\n", strings.Join(cfg.AllowedASNs, " "))
@@ -2962,13 +3022,13 @@ func (cfg *Config) GenerateCaddyfile() string {
 		fmt.Fprintf(&b, "    robots_txt_honeypot_secret %q\n", cfg.RobotsTxtHoneypotSecret)
 	}
 	for _, ua := range cfg.BlockUserAgents {
-		fmt.Fprintf(&b, "    block_user_agents %q\n", ua)
+		fmt.Fprintf(&b, "    block_user_agents %s\n", formatCaddyArg(ua))
 	}
 	for _, ua := range cfg.AllowUserAgents {
-		fmt.Fprintf(&b, "    allow_user_agents %q\n", ua)
+		fmt.Fprintf(&b, "    allow_user_agents %s\n", formatCaddyArg(ua))
 	}
 	for _, trap := range cfg.HoneypotTrapPaths {
-		fmt.Fprintf(&b, "    honeypot_trap_paths %q\n", trap)
+		fmt.Fprintf(&b, "    honeypot_trap_paths %s\n", formatCaddyArg(trap))
 	}
 	if cfg.TrapBanDuration != "" {
 		fmt.Fprintf(&b, "    trap_ban_duration %s\n", cfg.TrapBanDuration)

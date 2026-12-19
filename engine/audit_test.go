@@ -599,3 +599,45 @@ func TestAuditConfig_CloudHostValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditConfig_DoubleEscapedDotWarning(t *testing.T) {
+	t.Run("Flags double-escaped dots in allowPatterns and blockPatterns", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.AllowPatterns = []string{`(?i)^/(favicon\\.ico|manifest\\.json)$`}
+		cfg.BlockPatterns = []string{`(?i)^/secret\\.env$`}
+
+		rep := AuditConfig(cfg, "double-escape.json")
+		count := 0
+		for _, issue := range rep.Issues {
+			if issue.Code == "RW-A034" {
+				count++
+				if issue.Severity != SeverityWarning {
+					t.Errorf("expected RW-A034 to be SeverityWarning, got %v", issue.Severity)
+				}
+			}
+		}
+		if count != 2 {
+			t.Errorf("expected 2 RW-A034 warnings (allowPatterns + blockPatterns), got %d (issues=%+v)", count, rep.Issues)
+		}
+	})
+
+	t.Run("Ignores single, triple, quadruple backslashes and character classes", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.AllowPatterns = []string{
+			`(?i)^/(favicon\.ico|manifest\.json)$`,
+			`(?i)^/a\\\.b$`,
+			`(?i)^/c\\\\.d$`,
+			`(?i)^/e[\\.]f$`,
+		}
+		cfg.BlockPatterns = []string{
+			`(?i)^/.*$`,
+		}
+
+		rep := AuditConfig(cfg, "clean-escape.json")
+		for _, issue := range rep.Issues {
+			if issue.Code == "RW-A034" {
+				t.Errorf("unexpected RW-A034 warning for valid/non-pair pattern: %s", issue.Message)
+			}
+		}
+	})
+}

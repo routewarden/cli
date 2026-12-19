@@ -769,6 +769,25 @@ func AuditConfig(cfg *Config, filename string) *AuditReport {
 		})
 	}
 
+	// ── Rule RW-A034: Double-Escaped Dot in Regex Pattern ───────────────────
+	checkDoubleEscapedDot := func(patterns []string, field string) {
+		for _, p := range patterns {
+			if normalized, changed := normalizeDoubleEscapedDot(p); changed {
+				report.Issues = append(report.Issues, AuditIssue{
+					Code:        "RW-A034",
+					Severity:    SeverityWarning,
+					Title:       "Double-Escaped Dot in Regex Pattern",
+					Message:     fmt.Sprintf("Pattern %q contains '\\\\.' which matches a literal backslash followed by any character instead of a literal dot '.'. This commonly happens when JSON-escaped patterns are pasted into Caddyfiles or single-quoted YAML.", p),
+					Pattern:     p,
+					Field:       field,
+					Remediation: fmt.Sprintf("Replace '\\\\.' with '\\.' (e.g. %q). Use double-escaped '\\\\.' only inside JSON, TOML, Lua, or double-quoted YAML strings.", normalized),
+				})
+			}
+		}
+	}
+	checkDoubleEscapedDot(cfg.AllowPatterns, "allowPatterns")
+	checkDoubleEscapedDot(cfg.BlockPatterns, "blockPatterns")
+
 	report.finalize(false)
 	return report
 }
@@ -933,7 +952,7 @@ func (r *AuditReport) ToSARIF() ([]byte, error) {
 				Tool: sarifTool{
 					Driver: sarifDriver{
 						Name:           "RouteWarden Security Linter",
-						Version:        "5.5.0", // tool version
+						Version:        "5.5.1", // tool version
 						InformationURI: "https://routewarden.github.io",
 						Rules:          rules,
 					},
